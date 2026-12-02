@@ -1,55 +1,39 @@
-# Can a signed-in website authorize an agent’s MCP client to keep working after the tab closes?
+# Can a signed-in website authorize an agent's MCP client to keep working after the tab closes?
 
-[Discussion in this fork](https://github.com/MCPAppsBuilders/webmcp/issues/1) · [Protocol and trust](protocol.md) · [WebMCP issue review](research.md) · [Demo scenario](demo.md)
+[Protocol and trust](protocol.md) · [Demo scenario](demo.md) · [WebMCP issue review](research.md) · [Original discussion in this fork](https://github.com/MCPAppsBuilders/webmcp/issues/1)
 
-## Use case
+A signed-in shopper asks an agent to check an order's shipment after closing the merchant tab. The agent already knows the remote MCP resource. The merchant page starts the authorization while the shopper is present, and the MCP client carries out the later check using its own access token.
 
-A customer is looking at an order and asks their agent to check its shipping status again later. The customer is signed in to the merchant’s website. The agent already knows the merchant’s remote MCP endpoint. Shipment status lives on the server, so the later check can run after the customer closes the tab.
+## Proposed flow with ID-JAG
 
-The page can read the order using the customer’s web session. The agent’s MCP client needs authorization that the remote service accepts. If the resource’s OAuth authorization server can reuse the existing sign-in, the usual authorization code flow with PKCE may already meet this need. The case I’d like to discuss is a site with its own login and a resource authorization server that trusts the site to identify the customer and convey their approval.
+1. A WebMCP tool checks the merchant session and records approval for a known agent client, one MCP resource and read-only access. It returns a short-lived request reference to the host. The host can use this reference to start authorization, which still requires the correct user session and client.
+2. The merchant and the agent client use a common OpenID Connect identity provider. The agent client starts an authorization-code flow with PKCE at that provider, which can reuse the shopper's existing SSO session. The provider issues an ID token for the agent's registered OIDC client.
+3. Once the MCP client holds the identity assertion, it authenticates at the identity provider and exchanges the ID token for an **ID-JAG** under RFC 8693. This is the point at which the MCP-side discussion about exchanging a credential the host already holds becomes relevant. [IETF draft, §4.3](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-identity-assertion-authz-grant-06#section-4.3) · [modelcontextprotocol/ext-auth#20](https://github.com/modelcontextprotocol/ext-auth/issues/20)
+4. The client presents the ID-JAG to the resource's authorization server as a JWT bearer assertion under RFC 7523. That server issues the access token the client uses for remote calls. The merchant tab can close once the client has that access token. [IETF draft, §4.4](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-identity-assertion-authz-grant-06#section-4.4)
 
-## Where this comes up today
-
-- A storefront implementer reports that its WebMCP tools use the visitor’s session while its HTTP MCP endpoint requires a separate bearer credential. [WebMCP #266](https://github.com/webmachinelearning/webmcp/issues/266)
-- The author of #322 argues that an agent should call a remote service directly when the operation only needs server-side data. The difference between a browser worker inheriting a session and a remote MCP client managing its own credentials also came up in the original design discussion. [WebMCP #322](https://github.com/webmachinelearning/webmcp/issues/322#issuecomment-6037998393) · [PR #19](https://github.com/webmachinelearning/webmcp/pull/19#issuecomment-3259219318)
-- In the discussion about authentication context for tools, an editor suggested raising the authentication needs of a remote MCP bridge in a separate proposal. [WebMCP #87](https://github.com/webmachinelearning/webmcp/issues/87#issuecomment-5842006818)
-
-## One possible approach
-
-While the tab is open, the agent asks a website tool for a short-lived *subject token* for one MCP resource. The website identifies the customer from its session and checks an existing grant or asks for approval for the client, resource and permissions. The session cookie stays with the site.
-
-Once the website has issued a subject token, the agent passes it to its MCP client. The MCP project discusses how that client can exchange a token it already holds on the user’s behalf for access to a remote MCP server. [modelcontextprotocol/ext-auth#20](https://github.com/modelcontextprotocol/ext-auth/issues/20)
-
-In this example, the agent runtime keeps the subject token out of the model input. The MCP client authenticates with its own credentials at the resource’s authorization server and exchanges the subject token there. The server checks its trust in the website’s issuer and verifies the user, intended client, resource, permissions and expiry. It issues an *access token* that the client can use directly at the MCP server while the grant and token remain valid. [RFC 8693 §2](https://www.rfc-editor.org/rfc/rfc8693.html#section-2)
-
-<details>
-<summary>Example tool contract and call sequence</summary>
-
-A provisional tool name is `oauth_prepare_token_exchange`. Its inputs are `resource` (the canonical MCP resource URI), `authorization_server` (the issuer chosen from verified resource metadata), `client_id` (the intended redeemer) and optional `scope`. Its result contains `subject_token`, `subject_token_type` and optionally `expires_in` in seconds. The client resolves the token endpoint from the selected issuer’s metadata. Supplying a client ID at issuance identifies the intended client. The client proves its identity during exchange. Token format, binding and lifetime are design choices for discussion. [RFC 8693 §2.1](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1) · [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
+ID-JAG specifies a new authorization grant profile and JWT assertion type. The OAuth wire values remain `urn:ietf:params:oauth:grant-type:token-exchange` at the IdP and `urn:ietf:params:oauth:grant-type:jwt-bearer` at the resource authorization server. The demo pins revision 06 of the IETF Internet-Draft. MCP already uses the pattern in its Enterprise-Managed Authorization extension. The WebMCP-to-OIDC handoff and merchant approval are specific to this proposal. [IETF draft](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-assertion-authz-grant/06/) · [MCP Enterprise-Managed Authorization](https://blog.modelcontextprotocol.io/posts/enterprise-managed-auth/)
 
 ```mermaid
 sequenceDiagram
-    participant W as Website and issuer
-    participant H as Agent runtime
-    participant C as Agent's MCP client
-    participant A as Authorization server
-    participant R as Remote MCP server
-    H->>W: Request credential for resource and permissions
-    W->>W: Check web session and user authorization
-    W-->>H: Subject token and type
-    H->>C: Pass credential internally
-    C->>A: Authenticate client and exchange subject token
-    A-->>C: Access token for the MCP resource
-    Note over C,R: The tab can now close
-    C->>R: Read shipment status with access token
+    participant W as Storefront
+    participant C as Agent and MCP client
+    participant I as Identity provider
+    participant A as Resource authorization server
+    participant M as MCP resource
+    C->>W: Request scoped approval
+    W-->>C: Approval reference
+    C->>I: Start OIDC with PKCE
+    I-->>C: ID token for agent client
+    C->>I: Token Exchange
+    I-->>C: ID-JAG
+    C->>A: JWT bearer grant
+    A-->>C: MCP access token
+    Note over C,M: Storefront tab closes
+    C->>M: Read shipment status
 ```
 
-</details>
+## What the demo should establish
 
-The example starts after discovery and concerns new requests to a protected service. Resuming an outstanding tool invocation across a navigation is a separate use case covered by the [Continuation Tokens explainer](https://github.com/webmachinelearning/webmcp/blob/47e2b993ea9fd0599ffca3f58588eb3fd5f474f2/continuations-explainer.md#future-extensions-out-of-scope-for-initial-proposal). Identifying which agent originally invoked the website tool or proving that it used WebMCP is outside this discussion.
+Can a merchant page initiate authorization for an existing login and a particular resource, then step out before the client makes a later call? The trial assumes an IdP and resource authorization server with a preconfigured trust relationship. A site with an isolated session would need a way to federate or establish the user's identity at a trusted IdP. If the resource authorization server can authorize the client through ordinary OAuth with the same login and an acceptable user experience, that flow also covers the use case.
 
-## Questions for implementers
-
-Has anyone deployed this exact handoff, or met the same need with the regular OAuth flow when the site and authorization server have separate sessions?
-
-Could an ordinary registered WebMCP tool plus host-side credential handling support this across implementations? If something is missing, which behavior would need to be specified by WebMCP, and which belongs in the MCP authorization discussion?
+The scenario concerns new calls to a known remote service. WebMCP's continuation tokens address resuming an outstanding web tool invocation. [WebMCP continuation tokens](https://github.com/webmachinelearning/webmcp/blob/47e2b993ea9fd0599ffca3f58588eb3fd5f474f2/continuations-explainer.md)
